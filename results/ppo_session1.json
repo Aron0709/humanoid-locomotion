@@ -1,0 +1,15 @@
+{
+  "controller": "runs/ppo_walk",
+  "push_survival": {
+    "0.00": 1.0,
+    "0.20": 1.0,
+    "0.40": 0.8,
+    "0.60": 0.2,
+    "0.80": 0.0
+  },
+  "walk": {
+    "mean_episode_len": 1000.0,
+    "max_episode_len": 1000.0,
+    "mean_abs_vx_error": 0.363180412834522
+  }
+}
