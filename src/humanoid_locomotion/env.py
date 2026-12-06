@@ -39,9 +39,14 @@ CTRL_DT = SIM_DT * DECIMATION
 OBS_DIM = 3 + 3 + 3 + N_ACT * 3 + 2 + 1 + 2
 FALL_HEIGHT = 0.5  # m, pelvis
 FALL_TILT = 0.8  # rad
-CMD_LOW = np.array([-0.3, -0.2, -0.5])
-CMD_HIGH = np.array([0.8, 0.2, 0.5])
+CMD_LOW = np.array([-0.2, -0.1, -0.3])
+CMD_HIGH = np.array([0.7, 0.1, 0.3])
 SWING_HEIGHT = 0.08  # m, target foot clearance at mid-swing
+MIN_CMD = 0.05  # commands with norm below this count as "stand still"
+# Reference stepping pattern: during a leg's swing half of the gait clock, hip pitch, knee and
+# ankle pitch targets are offset by (-1, +2, -1) * amp * sin(swing phase), which lifts the foot
+# while keeping the sole roughly parallel to the floor. The policy acts as a residual on top.
+REF_GAIT_SHAPE = (-1.0, 2.0, -1.0)
 
 
 @dataclass
@@ -52,19 +57,25 @@ class EnvConfig:
     max_steps: int = 1000  # 20 s
     action_scale: float = 0.25  # rad
     gait_period: float = 0.8  # s, full stride (two steps)
+    push_range: tuple[float, float] = (0.5, 1.0)  # push size as a fraction of max_push
     fixed_command: tuple[float, float, float] | None = None
     zero_command_prob: float = 0.1
+    ref_gait_amp: float = 0.25  # rad, reference stepping amplitude (0 = no reference)
+    lin_vel_sigma: float = 0.15  # (m/s)^2, width of the velocity-tracking kernel
+    air_time_target: float = 0.3  # s, rewarded swing duration per step
     randomize: bool = True  # friction / mass / init noise
+    randomize_kp: float = 0.0  # +- fraction of PD-gain randomization per episode
     obs_noise: bool = True
     reward_weights: dict[str, float] = field(
         default_factory=lambda: {
-            "lin_vel": 1.5,
+            "lin_vel": 3.0,
             "ang_vel": 0.5,
-            "alive": 0.5,
+            "alive": 0.2,
             "upright": 0.5,
             "height": 0.3,
-            "contact": 0.4,
+            "contact": 0.6,
             "swing_height": 0.3,
+            "air_time": 1.0,
             "action_rate": 0.01,
             "torque": 2e-5,
             "lin_vel_z": 0.2,
@@ -102,6 +113,15 @@ class G1WalkEnv(gym.Env[np.ndarray, np.ndarray]):
         self.floor_geom = self.model.geom("floor").id
         self.base_friction = self.model.geom_friction.copy()
         self.base_mass = self.model.body_mass.copy()
+        self.base_gain = self.model.actuator_gainprm[:, 0].copy()
+        self.base_bias = self.model.actuator_biasprm[:, 1:3].copy()
+        idx = {n: i for i, n in enumerate(POLICY_JOINTS)}
+        self.ref_idx = [
+            [idx[f"{side}_{j}_joint"] for j in ("hip_pitch", "knee", "ankle_pitch")]
+            for side in ("left", "right")
+        ]
+        self.air_time = np.zeros(2)
+        self.last_contacts = np.ones(2, dtype=bool)
         self.observation_space = gym.spaces.Box(-np.inf, np.inf, (OBS_DIM,), np.float32)
         self.action_space = gym.spaces.Box(-1.0, 1.0, (N_ACT,), np.float32)
         self.command = np.zeros(3)
@@ -136,12 +156,28 @@ class G1WalkEnv(gym.Env[np.ndarray, np.ndarray]):
                     c[k] = True
         return c
 
+    def moving(self) -> bool:
+        return bool(np.linalg.norm(self.command) >= MIN_CMD)
+
     def stance_mask(self) -> np.ndarray:
-        """Desired contact per foot from the gait clock (zero command: both feet down)."""
-        if np.linalg.norm(self.command) < 0.05:
+        """Desired contact per foot from the gait clock (zero command: both feet down).
+        Left foot swings while sin(phase) < 0, right foot while sin(phase) > 0."""
+        if not self.moving():
             return np.ones(2, dtype=bool)
         s = np.sin(2 * np.pi * self.phase)
-        return np.array([s >= -0.1, s <= 0.1])
+        return np.array([s >= 0.0, s <= 0.0])
+
+    def reference_offset(self) -> np.ndarray:
+        """Joint-target offset of the reference stepping pattern (zero when standing still)."""
+        off = np.zeros(N_ACT)
+        if not self.moving() or self.cfg.ref_gait_amp == 0.0:
+            return off
+        s = np.sin(2 * np.pi * self.phase)
+        lift = (max(0.0, -s), max(0.0, s))  # left swings on the negative half-wave
+        for leg in range(2):
+            for j, k in zip(self.ref_idx[leg], REF_GAIT_SHAPE, strict=True):
+                off[j] = k * self.cfg.ref_gait_amp * lift[leg]
+        return off
 
     def _obs(self) -> np.ndarray:
         d = self.data
@@ -181,12 +217,22 @@ class G1WalkEnv(gym.Env[np.ndarray, np.ndarray]):
             d.qpos[self.qadr] += self.np_random.uniform(-0.05, 0.05, N_ACT)
             m.geom_friction[self.floor_geom, 0] = self.np_random.uniform(0.6, 1.2)
             m.body_mass[:] = self.base_mass * self.np_random.uniform(0.9, 1.1, m.nbody)
+        if self.cfg.randomize_kp > 0.0:
+            r = self.cfg.randomize_kp
+            scale = self.np_random.uniform(1.0 - r, 1.0 + r, m.nu)
+            m.actuator_gainprm[:, 0] = self.base_gain * scale
+            m.actuator_biasprm[:, 1:3] = self.base_bias * scale[:, None]
+        else:
+            m.actuator_gainprm[:, 0] = self.base_gain
+            m.actuator_biasprm[:, 1:3] = self.base_bias
         d.ctrl[:] = self.ctrl0
         mujoco.mj_forward(m, d)
         self.command = self._sample_command()
         self.prev_action = np.zeros(N_ACT)
         self.steps = 0
         self.pushes_applied = 0
+        self.air_time = np.zeros(2)
+        self.last_contacts = np.ones(2, dtype=bool)
         self.phase = float(self.np_random.random()) if self.cfg.randomize else 0.0
         self.next_push = np.inf
         if self.cfg.pushes:
@@ -196,10 +242,11 @@ class G1WalkEnv(gym.Env[np.ndarray, np.ndarray]):
     def step(self, action: np.ndarray) -> tuple[np.ndarray, float, bool, bool, dict[str, Any]]:
         m, d = self.model, self.data
         a = np.clip(np.asarray(action, dtype=float), -1.0, 1.0)
-        d.ctrl[self.act_ids] = self.default_q + self.cfg.action_scale * a
+        target = self.default_q + self.reference_offset() + self.cfg.action_scale * a
+        d.ctrl[self.act_ids] = target
         if self.cfg.pushes and self.steps >= self.next_push:
             ang = self.np_random.uniform(0, 2 * np.pi)
-            mag = self.np_random.uniform(0.5, 1.0) * self.cfg.max_push
+            mag = self.np_random.uniform(*self.cfg.push_range) * self.cfg.max_push
             self.apply_push(mag * np.array([np.cos(ang), np.sin(ang)]))
             self._schedule_push()
         for _ in range(DECIMATION):
@@ -229,17 +276,28 @@ class G1WalkEnv(gym.Env[np.ndarray, np.ndarray]):
         grav = quat_rotate_inverse(quat, np.array([0.0, 0.0, -1.0]))
         contacts = self.foot_contacts()
         desired = self.stance_mask()
+        # feet air time (legged_gym style): on touchdown, reward the swing duration in excess
+        # of a target; only for non-zero commands so standing still is not penalized.
+        self.air_time += CTRL_DT
+        touchdown = contacts & ~self.last_contacts
+        air_reward = float(np.sum((self.air_time - self.cfg.air_time_target) * touchdown))
+        air_reward = min(air_reward, 0.2)
+        self.air_time[contacts] = 0.0
+        self.last_contacts = contacts
+        if not self.moving():
+            air_reward = 0.0
         foot_z = np.array([d.site_xpos[sid][2] for sid in self.foot_site]) - 0.033
         swing = ~desired
         swing_err = float(np.sum(swing * (foot_z - SWING_HEIGHT) ** 2))
         terms = {
-            "lin_vel": np.exp(-lin_err / 0.1),
+            "lin_vel": np.exp(-lin_err / self.cfg.lin_vel_sigma),
             "ang_vel": np.exp(-ang_err / 0.1),
             "alive": 1.0,
             "upright": np.exp(-float(np.sum(grav[:2] ** 2)) / 0.05),
             "height": np.exp(-((d.qpos[2] - STANCE_HEIGHT) ** 2) / 0.005),
             "contact": float(np.mean(contacts == desired)),
             "swing_height": np.exp(-swing_err / 0.002) if swing.any() else 1.0,
+            "air_time": air_reward / CTRL_DT,
             "action_rate": -float(np.sum((a - self.prev_action) ** 2)),
             "torque": -float(np.sum(d.actuator_force**2)),
             "lin_vel_z": -float(d.qvel[2] ** 2),
